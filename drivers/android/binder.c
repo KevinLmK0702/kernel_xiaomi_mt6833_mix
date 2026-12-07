@@ -81,6 +81,9 @@
 #include "binder_alloc.h"
 #include "binder_internal.h"
 #include "binder_trace.h"
+#ifdef CONFIG_REKERNEL
+#include <net/rekernel.h>
+#endif /* CONFIG_REKERNEL */
 #ifdef CONFIG_MTK_TASK_TURBO
 #include <mt-plat/turbo_common.h>
 #endif
@@ -3473,6 +3476,44 @@ static int binder_fixup_parent(struct binder_transaction *t,
 	return 0;
 }
 
+#ifdef CONFIG_REKERNEL
+static bool binder_can_update_transaction(struct binder_transaction *t1,
+					  struct binder_transaction *t2)
+{
+	if (!t1 || !t2 || !t1->buffer || !t2->buffer ||
+	    !t1->buffer->target_node || !t2->buffer->target_node ||
+	    !t1->to_proc || !t2->to_proc)
+		return false;
+	if ((t1->flags & t2->flags & (TF_ONE_WAY | REKERNEL_TF_UPDATE_TXN)) !=
+	    (TF_ONE_WAY | REKERNEL_TF_UPDATE_TXN))
+		return false;
+	if (t1->to_proc->tsk == t2->to_proc->tsk && t1->code == t2->code &&
+	    t1->flags == t2->flags && t1->buffer->pid == t2->buffer->pid &&
+	    t1->buffer->target_node->ptr == t2->buffer->target_node->ptr &&
+	    t1->buffer->target_node->cookie == t2->buffer->target_node->cookie)
+		return true;
+	return false;
+}
+
+static struct binder_transaction *
+binder_find_outdated_transaction_ilocked(struct binder_transaction *t,
+					 struct list_head *target_list)
+{
+	struct binder_work *w;
+
+	list_for_each_entry(w, target_list, entry) {
+		struct binder_transaction *t_queued;
+
+		if (w->type != BINDER_WORK_TRANSACTION)
+			continue;
+		t_queued = container_of(w, struct binder_transaction, work);
+		if (binder_can_update_transaction(t_queued, t))
+			return t_queued;
+	}
+	return NULL;
+}
+#endif /* CONFIG_REKERNEL */
+
 /**
  * binder_proc_transaction() - sends a transaction to a process and wakes it up
  * @t:		transaction to send
@@ -3498,6 +3539,9 @@ static bool binder_proc_transaction(struct binder_transaction *t,
 	struct binder_priority node_prio;
 	bool oneway = !!(t->flags & TF_ONE_WAY);
 	bool pending_async = false;
+#ifdef CONFIG_REKERNEL
+	struct binder_transaction *t_outdated = NULL;
+#endif /* CONFIG_REKERNEL */
 
 	BUG_ON(!node);
 	binder_node_lock(node);
@@ -3536,6 +3580,16 @@ static bool binder_proc_transaction(struct binder_transaction *t,
 	} else if (!pending_async) {
 		binder_enqueue_work_ilocked(&t->work, &proc->todo);
 	} else {
+#ifdef CONFIG_REKERNEL
+		if ((t->flags & REKERNEL_TF_UPDATE_TXN) &&
+		    rekernel_task_frozen(proc->tsk)) {
+			t_outdated = binder_find_outdated_transaction_ilocked(t,
+							&node->async_todo);
+			if (t_outdated) {
+				list_del_init(&t_outdated->work.entry);
+			}
+		}
+#endif /* CONFIG_REKERNEL */
 		binder_enqueue_work_ilocked(&t->work, &node->async_todo);
 	}
 
@@ -3544,6 +3598,19 @@ static bool binder_proc_transaction(struct binder_transaction *t,
 
 	binder_inner_proc_unlock(proc);
 	binder_node_unlock(node);
+
+#ifdef CONFIG_REKERNEL
+	if (t_outdated) {
+		struct binder_buffer *buffer = t_outdated->buffer;
+
+		t_outdated->buffer = NULL;
+		buffer->transaction = NULL;
+		binder_transaction_buffer_release(proc, buffer, 0, false);
+		binder_alloc_free_buf(&proc->alloc, buffer);
+		kfree(t_outdated);
+		binder_stats_deleted(BINDER_STAT_TRANSACTION);
+	}
+#endif /* CONFIG_REKERNEL */
 
 	return true;
 }
@@ -3941,6 +4008,11 @@ static void binder_transaction(struct binder_proc *proc,
 		}
 	}
 
+#ifdef CONFIG_REKERNEL
+	if (target_proc)
+		rekernel_binder_transaction(reply, proc->pid, proc->tsk,
+					    target_proc->pid, target_proc->tsk, tr);
+#endif /* CONFIG_REKERNEL */
 	trace_binder_transaction(reply, t, target_node);
 
 #ifdef BINDER_WATCHDOG
