@@ -1,0 +1,43 @@
+menu "Re:Kernel"
+
+config REKERNEL
+	bool "Re:Kernel support"
+	depends on NET && INET
+	default y
+	help
+	  Make tombstone users get a better experience.
+	  Built-in Re:Kernel v11.7 for NonGKI kernels (3.18-5.4).
+
+config REKERNEL_GENL
+	bool "Re:Kernel Generic Netlink transport"
+	depends on REKERNEL
+	default y
+	help
+	  Register the "rekernel" Generic Netlink family (v10+/v11+ ABI).
+	  Used by modern librekernel-based tombstone apps.
+
+config REKERNEL_LEGACY_NETLINK
+	bool "Re:Kernel legacy raw-netlink transport"
+	depends on REKERNEL
+	default y
+	help
+	  Open a legacy raw-netlink server (units 22-25, USER_PORT 100)
+	  with /proc/rekernel discovery for older tombstone apps such as
+	  legacy NoActive. Can safely coexist with Generic Netlink.
+
+config REKERNEL_NETWORK
+	bool "Re:Kernel NetReceive unfreeze support"
+	depends on REKERNEL && NETFILTER
+	default y
+	help
+	  Allow Re:Kernel to monitor inbound TCP packets for UIDs opted in
+	  by the userspace tombstone daemon via ADD_MONITOR_NET.
+
+config REKERNEL_DEBUG
+	bool "Re:Kernel debug mode"
+	depends on REKERNEL
+	default n
+	help
+	  Enable Re:Kernel debug logging output.
+
+endmenu

@@ -487,4 +487,7 @@ source "drivers/net/hyperv/Kconfig"
 
 source "drivers/net/wireguard/Kconfig"
 
+
+source "drivers/net/rekernel/Kconfig"
+
 endif # NETDEVICES
