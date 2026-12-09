@@ -228,6 +228,8 @@ jobs:
 
       
       - name: 集成 BakaSU / SUSFS 并在 evergo_defconfig 里追加对应配置
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -255,11 +257,31 @@ jobs:
 
             elif [ "${VARIANT}" = "BakaSU+SUSFS" ]; then
               echo "==> [2/3] 应用 SUSFS 内核补丁"
-              curl -fsSL --retry 5 --retry-delay 3 -o susfs_patch_to_4.14_fixed.patch \
-                "https://raw.githubusercontent.com/KevinLmK0702/mix_kernel_extension/refs/heads/patches/KSUPatches/susfs_patch_to_4.14_fixed.patch"
-              git apply --verbose susfs_patch_to_4.14_fixed.patch
+              curl -fsSL --retry 5 --retry-delay 3 -o susfs_patch_to_4.14.patch \
+                "https://raw.githubusercontent.com/KevinLmK0702/NonGKI_Kernel_Build_2nd/refs/heads/mainline/Patches/Patch/susfs_patch_to_4.14.patch"
+
+              git apply --reject --verbose susfs_patch_to_4.14.patch || true
               test -f fs/susfs.c
               test -f include/linux/susfs.h
+
+              echo "==> [2.5/3] 应用 SUSFS 冲突修复增量补丁"
+              mapfile -t SUSFS_CONFLICT_PATCHES < <(
+                gh api "repos/KevinLmK0702/mix_kernel_extension/contents/KSUPatches/susfs_patch_to_conflicts?ref=patches" \
+                  --jq '.[] | select(.type == "file" and (.name | endswith(".patch"))) | .download_url' \
+                  | sort
+              )
+              if [ "${#SUSFS_CONFLICT_PATCHES[@]}" -eq 0 ]; then
+                echo "::error::未找到 SUSFS 冲突修复增量补丁"
+                exit 1
+              fi
+              for patch_url in "${SUSFS_CONFLICT_PATCHES[@]}"; do
+                patch_name="$(basename "${patch_url}")"
+                echo "  -> ${patch_name}"
+                curl -fsSL --retry 5 --retry-delay 3 -o "/tmp/${patch_name}" "${patch_url}"
+                git apply --verbose "/tmp/${patch_name}"
+              done
+
+              find . -name '*.rej' -delete
 
               echo "==> [3/3] 应用 SUSFS inline hook 补丁"
               curl -fsSL --retry 5 --retry-delay 3 \
