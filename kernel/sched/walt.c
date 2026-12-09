@@ -399,20 +399,21 @@ static void walt_fixup_pred_demand(struct rq *rq, struct task_struct *p,
 u64 walt_ktime_clock(void)
 {
 	/*
-	 * ktime_get_mono_fast_ns() is NMI safe and, unlike ktime_get(), does not
-	 * warn once timekeeping is suspended - which happens here because MTK's
-	 * s2idle path nests syscore_suspend inside a suspend.  It also keeps the
-	 * common case from storing a timestamp in a global, which bounced that
-	 * cache line between CPUs on every scheduling event.
+	 * While suspended (or while timekeeping already is, which happens because
+	 * MTK's s2idle path nests syscore_suspend inside a suspend) return the
+	 * value frozen by walt_suspend(): ktime_get() warns in that state.
 	 *
-	 * The frozen value comes from walt_suspend(): the fast clock is only
-	 * frozen once the timekeeper is, and this syscore callback has been
-	 * observed to run before that.
+	 * Otherwise use ktime_get_ns(), not ktime_get_mono_fast_ns(): the fast
+	 * accessor is documented as "not guaranteed to be monotonic across an
+	 * update", and WALT subtracts timestamps as u64 (wallclock - mark_start,
+	 * wallclock - last_wake_ts, ...), so a reading that steps back by a few
+	 * ns turns into a huge busy time.  ktime_get_ns() is a seqcount read and
+	 * stores nothing global either.
 	 */
 	if (unlikely(walt_ktime_suspended || timekeeping_suspended))
 		return ktime_to_ns(ktime_last);
 
-	return ktime_get_mono_fast_ns();
+	return ktime_get_ns();
 }
 
 /******************************************************************************
