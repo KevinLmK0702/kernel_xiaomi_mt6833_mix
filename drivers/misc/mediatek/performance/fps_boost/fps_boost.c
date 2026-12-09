@@ -44,10 +44,12 @@
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/cpumask.h>
 #include <linux/fs.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
+#include <linux/sched/signal.h>
 #include <linux/ratelimit.h>
 
 #define FPS_BOOST_PROC_DIR	"fps_boost"
@@ -116,7 +118,7 @@ static unsigned int fb_walt_pct;
 /* tunables (all exposed under /proc/fps_boost/)                       */
 static int  fb_enable;
 static int  fb_target_fps = 60;
-static int  fb_margin_fps = 1;
+static int  fb_margin_fps = 3;	/* fps below target that counts as a drop */
 static int  fb_boost_pct  = 60;	/* base strength: % of the cluster max */
 static int  fb_hold_ms    = 250;	/* keep boosting at least this long */
 static int  fb_sample_ms  = 200;	/* control loop period */
@@ -177,6 +179,11 @@ static int  fb_rtg_pid;			/* pid currently in the WALT group */
 static int  fb_rtg_cur_id;		/* group id in use for that pid */
 static bool fb_rtg_attached;
 
+#define FB_RTG_MAX_THREADS	3
+static int  fb_rtg_tids[FB_RTG_MAX_THREADS];	/* threads put in the group */
+static int  fb_rtg_ntids;
+static unsigned long fb_rtg_next_scan;		/* next thread re-evaluation */
+
 static struct workqueue_struct *fb_wq;
 static struct delayed_work fb_dwork;
 static DEFINE_MUTEX(fb_lock);
@@ -191,15 +198,18 @@ static void fb_note_interval(unsigned long long interval_ns)
 		interval_ns = fb_last_interval_ns ? fb_last_interval_ns
 						  : 16666666ULL;	/* 60fps */
 
-	fb_last_interval_ns = interval_ns;
+	WRITE_ONCE(fb_last_interval_ns, interval_ns);
 
-	if (fb_ema_interval_ns == 0)
-		fb_ema_interval_ns = interval_ns;
-	else
-		fb_ema_interval_ns = (fb_ema_interval_ns * 3 + interval_ns) >> 2;
+	if (!READ_ONCE(fb_ema_interval_ns)) {
+		WRITE_ONCE(fb_ema_interval_ns, interval_ns);
+	} else {
+		u64 ema = READ_ONCE(fb_ema_interval_ns);
 
-	if (fb_sample_count < 0xffffffffU)
-		fb_sample_count++;
+		WRITE_ONCE(fb_ema_interval_ns, (ema * 3 + interval_ns) >> 2);
+	}
+
+	if (READ_ONCE(fb_sample_count) < 0xffffffffU)
+		WRITE_ONCE(fb_sample_count, READ_ONCE(fb_sample_count) + 1);
 }
 
 /* Forget the measured cadence: a newly tracked renderer must not inherit the
@@ -209,9 +219,9 @@ static void fb_note_interval(unsigned long long interval_ns)
  */
 static void fb_reset_ema(void)
 {
-	fb_last_interval_ns = 0;
-	fb_ema_interval_ns = 0;
-	fb_sample_count = 0;
+	WRITE_ONCE(fb_last_interval_ns, 0ULL);
+	WRITE_ONCE(fb_ema_interval_ns, 0ULL);
+	WRITE_ONCE(fb_sample_count, 0);
 }
 
 /* Newest sign of life from either frame source */
@@ -298,6 +308,68 @@ static unsigned int fb_tier_pct(unsigned int fps, unsigned int target)
 /* GED-KPI main-head notifier: carries the app's target fps and, on ROMs whose
  * display path does not feed us, a coarse cadence fallback.
  */
+/*
+ * Decide which renderer head to track.
+ *
+ * PiP, split screen and video overlays all report frames through this
+ * notifier, and "the last head that reported wins" made the tracked pid flap
+ * between them: every switch reset the EMA and the warm-up that follows forced
+ * the boost off for a few hundred milliseconds.
+ *
+ * Count frames per head in a one second window and hand the tracking over only
+ * to a head that either replaced a silent one or delivered clearly more frames
+ * (twice as many, and at least FB_HEAD_MIN_FRAMES).  Called once per frame, so
+ * keep it cheap: a single spinlock round.
+ */
+#define FB_HEAD_WINDOW_MS	1000
+#define FB_HEAD_MIN_FRAMES	10
+
+static DEFINE_SPINLOCK(fb_head_lock);
+static unsigned long fb_head_window;		/* start of the current window */
+static u32  fb_head_cur_frames;			/* frames of fb_pid in this window */
+static int  fb_head_chal_pid;			/* second head seen this window */
+static u32  fb_head_chal_frames;
+
+static bool fb_head_filter(int pid)
+{
+	unsigned long flags;
+	bool switched = false;
+
+	spin_lock_irqsave(&fb_head_lock, flags);
+
+	if (!fb_pid) {
+		fb_pid = pid;
+		switched = true;
+	} else if (!fb_head_window ||
+		   time_after(jiffies, fb_head_window +
+			      msecs_to_jiffies(FB_HEAD_WINDOW_MS))) {
+		if (fb_head_chal_pid && fb_head_chal_pid != fb_pid &&
+		    (!fb_head_cur_frames ||
+		     (fb_head_chal_frames >= FB_HEAD_MIN_FRAMES &&
+		      fb_head_chal_frames > 2 * fb_head_cur_frames))) {
+			fb_pid = fb_head_chal_pid;
+			switched = true;
+		}
+		fb_head_window = jiffies;
+		fb_head_cur_frames = 0;
+		fb_head_chal_pid = 0;
+		fb_head_chal_frames = 0;
+	}
+
+	if (pid == fb_pid)
+		fb_head_cur_frames++;
+	else if (pid == fb_head_chal_pid)
+		fb_head_chal_frames++;
+	else {
+		fb_head_chal_pid = pid;
+		fb_head_chal_frames = 1;
+	}
+
+	spin_unlock_irqrestore(&fb_head_lock, flags);
+
+	return switched;
+}
+
 static void fb_frame_notify(int pid, unsigned long long interval_ns,
 			    int target_fps, int target_fps_margin, int is_sf)
 {
@@ -312,25 +384,29 @@ static void fb_frame_notify(int pid, unsigned long long interval_ns,
 	if (is_sf)
 		goto chain;
 
-	if (target_fps > 0 && target_fps <= 300)
-		fb_ged_tgt = target_fps;
-
-	if (fb_pid != pid) {
-		fb_pid = pid;
+	/*
+	 * Pick the head to track first: the target fps of an overlay or a PiP
+	 * window is not the one we are boosting for.
+	 */
+	if (fb_head_filter(pid)) {
 		fb_reset_ema();
-		pr_info_ratelimited("[fps_boost] now tracking pid %d\n", pid);
+		pr_info_ratelimited("[fps_boost] now tracking pid %d\n", fb_pid);
 	}
+
+	if (pid == fb_pid && target_fps > 0 && target_fps <= 300)
+		fb_ged_tgt = target_fps;
 
 	now = ktime_get_mono_fast_ns();
 
-	/* GED hands us the frame's CPU time, not the frame interval, so only
-	 * trust it while the display source has gone quiet.
+	/*
+	 * GED reports the app's own frame interval (the TimeStamp1 delta, i.e.
+	 * queueBuffer to queueBuffer), which is a better signal than the display
+	 * path: that one also counts SurfaceFlinger recomposition and fires per
+	 * CRTC.  Feed the EMA from here and let fb_present_notify() only stand in
+	 * while GED is quiet.
 	 */
-	if (!fb_last_present_ns ||
-	    now - fb_last_present_ns > FB_IDLE_TIMEOUT_NS) {
-		fb_ged_samples++;
-		fb_note_interval(interval_ns);
-	}
+	fb_ged_samples++;
+	fb_note_interval(interval_ns);
 
 	fb_last_ged_ns = now;
 	(void)target_fps_margin;
@@ -353,15 +429,20 @@ static void fb_present_notify(void)
 		 * retry loop - this runs once per presented frame.
 		 */
 		now = ktime_get_mono_fast_ns();
-		if (fb_last_present_ns && now > fb_last_present_ns) {
-			gap = now - fb_last_present_ns;
-			/* feed the EMA only for active rendering; idle gaps would
-			 * drag the measured fps down and keep the boost on forever
-			 */
-			if (gap <= FB_PRESENT_MAX_GAP_NS)
-				fb_note_interval(gap);
-		} else {
-			fb_note_interval(0ULL);
+		/*
+		 * GED is the primary frame source; this path only stands in when GED
+		 * has gone quiet (display-only pipelines).  Idle gaps are dropped:
+		 * they would drag the measured fps down and keep the boost on forever.
+		 */
+		if (!fb_last_ged_ns ||
+		    now - fb_last_ged_ns > FB_IDLE_TIMEOUT_NS) {
+			if (fb_last_present_ns && now > fb_last_present_ns) {
+				gap = now - fb_last_present_ns;
+				if (gap <= FB_PRESENT_MAX_GAP_NS)
+					fb_note_interval(gap);
+			} else {
+				fb_note_interval(0ULL);
+			}
 		}
 		fb_last_present_ns = now;
 	}
@@ -544,30 +625,137 @@ static int fb_rtg_desired(bool boosting)
 	return 0;
 }
 
+/*
+ * Pick up to @max threads of @tgid with the highest WALT demand.
+ *
+ * sched_set_group_id() sets the group id of one task, and the id is only
+ * inherited at fork time, so attaching the tgid leader (what GED reports) left
+ * RenderThread and the worker threads out of the group - and those are the
+ * threads that carry the load the RTG boost is supposed to react to.
+ *
+ * Returns the number of tids written to @tids (0 when the tgid is gone).
+ */
+static int fb_rtg_pick_threads(int tgid, int *tids, int max)
+{
+	struct task_struct *leader, *t;
+	unsigned int bestd[FB_RTG_MAX_THREADS];
+	int best[FB_RTG_MAX_THREADS];
+	int n = 0, i, j;
+
+	if (max > FB_RTG_MAX_THREADS)
+		max = FB_RTG_MAX_THREADS;
+
+	leader = fb_find_task(tgid);
+	if (!leader)
+		return 0;
+
+	rcu_read_lock();
+	for_each_thread(leader, t) {
+		unsigned int d = t->ravg.demand;
+		int tid;
+
+		if (!d)
+			continue;
+
+		tid = task_pid_vnr(t);
+		if (!tid)
+			continue;
+
+		/* keep the array sorted, highest demand first */
+		for (i = 0; i < n; i++)
+			if (d > bestd[i])
+				break;
+		if (i >= max)
+			continue;
+
+		if (n < max)
+			n++;
+		for (j = n - 1; j > i; j--) {
+			bestd[j] = bestd[j - 1];
+			best[j] = best[j - 1];
+		}
+		bestd[i] = d;
+		best[i] = tid;
+	}
+	rcu_read_unlock();
+	put_task_struct(leader);
+
+	for (i = 0; i < n; i++)
+		tids[i] = best[i];
+
+	return n;
+}
+
 static void fb_rtg_detach(void)
 {
 	struct task_struct *task;
+	int i;
 
 	if (!fb_rtg_attached)
 		return;
 
-	task = fb_find_task(fb_rtg_pid);
-	if (task) {
+	for (i = 0; i < fb_rtg_ntids; i++) {
+		task = fb_find_task(fb_rtg_tids[i]);
+		if (!task)
+			continue;
 		/* only undo our own attachment */
 		if (sched_get_group_id(task) == (unsigned int)fb_rtg_cur_id)
 			sched_set_group_id(task, 0);
 		put_task_struct(task);
 	}
 
-	pr_info_ratelimited("[fps_boost] rtg: pid %d left group %d\n",
-			    fb_rtg_pid, fb_rtg_cur_id);
+	pr_info_ratelimited("[fps_boost] rtg: %d thread(s) left group %d\n",
+			    fb_rtg_ntids, fb_rtg_cur_id);
 	fb_rtg_attached = false;
+	fb_rtg_ntids = 0;
 	fb_rtg_pid = 0;
+}
+
+static void fb_rtg_attach(int pid, unsigned int grp_id)
+{
+	struct task_struct *task;
+	int tids[FB_RTG_MAX_THREADS];
+	int n, i;
+
+	if (fb_rtg_pid_user > 0) {
+		/* explicit thread: attach exactly that one */
+		tids[0] = pid;
+		n = 1;
+	} else {
+		n = fb_rtg_pick_threads(pid, tids, FB_RTG_MAX_THREADS);
+		if (!n) {
+			/* nothing busy enough yet: at least follow the leader */
+			tids[0] = pid;
+			n = 1;
+		}
+	}
+
+	fb_rtg_ntids = 0;
+	for (i = 0; i < n; i++) {
+		task = fb_find_task(tids[i]);
+		if (!task)
+			continue;
+		if (!sched_set_group_id(task, grp_id))
+			fb_rtg_tids[fb_rtg_ntids++] = tids[i];
+		put_task_struct(task);
+	}
+
+	if (!fb_rtg_ntids) {
+		pr_info_ratelimited("[fps_boost] rtg: pid %d not found\n", pid);
+		return;
+	}
+
+	fb_rtg_attached = true;
+	fb_rtg_pid = pid;
+	fb_rtg_cur_id = grp_id;
+	fb_rtg_next_scan = jiffies + HZ;
+
+	pr_info_ratelimited("[fps_boost] rtg: pid %d -> group %d (%d thread(s))\n",
+			    pid, grp_id, fb_rtg_ntids);
 }
 
 static void fb_apply_rtg(bool boosting)
 {
-	struct task_struct *task;
 	int pid = fb_rtg_target_pid();
 	int want = fb_rtg_desired(boosting);
 
@@ -577,25 +765,20 @@ static void fb_apply_rtg(bool boosting)
 	}
 
 	if (fb_rtg_attached) {
-		if (fb_rtg_pid == pid && fb_rtg_cur_id == want)
-			return;	/* membership already correct */
+		if (fb_rtg_pid == pid && fb_rtg_cur_id == want) {
+			/*
+			 * Same renderer and group: only re-evaluate which threads
+			 * belong to the group now and then.  An explicit rtg_pid is
+			 * never re-evaluated.
+			 */
+			if (fb_rtg_pid_user > 0 ||
+			    !time_after_eq(jiffies, fb_rtg_next_scan))
+				return;
+		}
 		fb_rtg_detach();
 	}
 
-	task = fb_find_task(pid);
-	if (!task) {
-		pr_info_ratelimited("[fps_boost] rtg: pid %d not found\n", pid);
-		return;
-	}
-
-	if (!sched_set_group_id(task, (unsigned int)want)) {
-		fb_rtg_attached = true;
-		fb_rtg_pid = pid;
-		fb_rtg_cur_id = want;
-		pr_info_ratelimited("[fps_boost] rtg: pid %d -> group %d\n",
-				    fb_rtg_pid, fb_rtg_cur_id);
-	}
-	put_task_struct(task);
+	fb_rtg_attach(pid, (unsigned int)want);
 }
 
 /*
@@ -681,6 +864,13 @@ static void fb_apply_actuator(bool on, unsigned int pct)
 	/* keep the WALT group membership in sync with the boost state */
 	fb_apply_rtg(on);
 
+	/*
+	 * Early detection is a second reason for the governor to ramp; take it
+	 * over only while we boost, so scrolling and app launches keep using it
+	 * when no frame boost is active.
+	 */
+	fb_walt_early_det(on);
+
 	/* and let the governor boost to our strength while we boost */
 	fb_sync_walt(on, pct);
 }
@@ -692,6 +882,7 @@ static void fb_control(struct work_struct *work)
 	unsigned int target = 0, fps = 0;
 	bool want = false;
 	bool requeue = true;
+	bool jank = false;
 
 	mutex_lock(&fb_lock);
 
@@ -707,14 +898,15 @@ static void fb_control(struct work_struct *work)
 		 */
 		fb_reset_ema();
 		want = false;
-	} else if (fb_ema_interval_ns == 0 ||
-		   fb_sample_count < FB_WARMUP_SAMPLES) {
+	} else if (!READ_ONCE(fb_ema_interval_ns) ||
+		   READ_ONCE(fb_sample_count) < FB_WARMUP_SAMPLES) {
 		/* no frames yet / warming up -> stay relaxed */
 		want = false;
 	} else {
 		int f, tg;
+		u64 ema = READ_ONCE(fb_ema_interval_ns);
 
-		fps = (unsigned int)(1000000000ULL / fb_ema_interval_ns);
+		fps = (unsigned int)(1000000000ULL / ema);
 		/* pick the band the app is actually rendering in and remember
 		 * it for the next tick (see fb_match_target())
 		 */
@@ -723,14 +915,30 @@ static void fb_control(struct work_struct *work)
 		f = (int)fps;
 		tg = (int)target;
 
+		/*
+		 * Jank: the smoothed frame interval is at least 30% longer than the
+		 * target one.  Evaluating the EMA instead of a single frame keeps one
+		 * outlier from holding the boost up on its own.
+		 */
+		jank = tg > 0 && ema &&
+		       ema * 10 > (1000000000ULL / (u64)tg) * 13;
+
 		if (f < tg - fb_margin_fps) {
 			/* dropping frames -> want boost */
 			want = true;
 			fb_last_jank_jiffies = jiffies;
 		} else if (fb_boosting) {
-			/* release once comfortably above target and hold expired */
-			if (f >= tg + fb_margin_fps &&
-			    time_after(jiffies,
+			/*
+			 * Release after hold_ms without a janky frame.
+			 *
+			 * The old rule required fps to climb above target + margin,
+			 * which vsync-capped content can never reach (60 fps locked
+			 * content cannot show 61), so a single late frame kept the
+			 * boost latched at boost_pct on every cluster forever.
+			 */
+			if (jank)
+				fb_last_jank_jiffies = jiffies;
+			if (time_after(jiffies,
 				       fb_last_jank_jiffies +
 				       msecs_to_jiffies(fb_hold_ms)))
 				want = false;
@@ -754,7 +962,7 @@ static void fb_control(struct work_struct *work)
 /* proc interface                                                      */
 static int fb_status_show(struct seq_file *m, void *v)
 {
-	u64 ema = fb_ema_interval_ns;
+	u64 ema = READ_ONCE(fb_ema_interval_ns);
 	unsigned int fps = ema ? (unsigned int)(1000000000ULL / ema) : 0;
 	int i;
 
@@ -776,7 +984,7 @@ static int fb_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "floor_en    : %d\n", fb_floor_en);
 	seq_printf(m, "pid         : %d\n", fb_pid);
 	seq_printf(m, "ema_fps     : %u\n", fps);
-	seq_printf(m, "samples     : %u\n", fb_sample_count);
+	seq_printf(m, "samples     : %u\n", READ_ONCE(fb_sample_count));
 	seq_printf(m, "all_samples : %u\n", fb_all_samples);
 	seq_printf(m, "ged_samples : %u\n", fb_ged_samples);
 	seq_printf(m, "boosting    : %u\n", fb_boosting);
@@ -943,7 +1151,7 @@ static ssize_t fb_node_write(struct file *file, const char __user *ubuf,
 		mutex_unlock(&fb_lock);
 
 		if (fb_wq)
-			queue_delayed_work(fb_wq, &fb_dwork, 0);
+			mod_delayed_work(fb_wq, &fb_dwork, 0);
 
 		return len;
 	}
@@ -955,7 +1163,6 @@ static ssize_t fb_node_write(struct file *file, const char __user *ubuf,
 	mutex_lock(&fb_lock);
 	if (p == &fb_enable) {
 		fb_enable = val ? 1 : 0;
-		fb_walt_early_det(fb_enable);
 	} else if (p == &fb_target_fps) {
 		fb_target_fps = clamp_val(val, 1, 300);
 		/* a plain single target supersedes the list */
@@ -988,10 +1195,12 @@ static ssize_t fb_node_write(struct file *file, const char __user *ubuf,
 	mutex_unlock(&fb_lock);
 
 	/* one tick so the new setting is acted upon right away; the actuator
-	 * itself never runs synchronously from here.
+	 * itself never runs synchronously from here.  mod_delayed_work(), not
+	 * queue_delayed_work(): the latter is a no-op while a tick is already
+	 * pending, which delayed tunable changes by up to one sample period.
 	 */
 	if (fb_wq)
-		queue_delayed_work(fb_wq, &fb_dwork, 0);
+		mod_delayed_work(fb_wq, &fb_dwork, 0);
 
 	return len;
 }
