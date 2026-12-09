@@ -159,6 +159,8 @@ struct sugov_cpu {
 	unsigned long util;
 	unsigned long max;
 	unsigned int flags;
+	/* not part of this cluster decision (idle, stale); under update_lock */
+	bool skip;
 
 	/* WALT load info filled by waltgov_cpu_load() */
 	struct walt_cpu_load walt_load;
@@ -411,8 +413,21 @@ static void walt_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 	u64 last_ws = sg_policy->last_ws;
 	unsigned int avg_freq;
 
-	/* The WALT window may have been reset (suspend, window resize) */
-	if (curr_ws <= last_ws) {
+	/*
+	 * Same window as last time: nothing to roll over.  Older window: every
+	 * rq rolls its window lazily, so on a shared policy a CPU that has not
+	 * seen an event yet still reports the previous window start.  Neither
+	 * case may touch the tracker - resetting it here wiped curr_cycles and
+	 * avg_cap on almost every update, which kept avg_cap at 0 and with it
+	 * the hispeed boost off.  Only a jump back by more than a couple of
+	 * windows is a real restart of the window sequence.
+	 */
+	if (curr_ws == last_ws ||
+	    (curr_ws < last_ws &&
+	     last_ws - curr_ws <= 2 * (u64)walt_ravg_window))
+		return;
+
+	if (curr_ws < last_ws) {
 		sg_policy->last_ws = curr_ws;
 		sg_policy->curr_cycles = 0;
 		sg_policy->last_cyc_update_time = curr_ws;
@@ -505,16 +520,32 @@ static unsigned int walt_rtg_boost_freq(struct sugov_policy *sg_policy)
 static unsigned int walt_snap_freq(struct cpufreq_policy *policy,
 				   unsigned int freq)
 {
-	int idx;
+	struct cpufreq_frequency_table *pos;
+	unsigned int below = 0, above = 0;
 
 	if (!policy->freq_table)
 		return freq;
 
-	idx = cpufreq_frequency_table_target(policy, freq, CPUFREQ_RELATION_H);
-	if (idx < 0)
-		return freq;
+	/*
+	 * Walk the table by hand: cpufreq_frequency_table_target() clamps to
+	 * [policy->min, policy->max] first, and the result is now cached.  A
+	 * value snapped while thermal held policy->max down (or while fps_boost
+	 * held policy->min up) would otherwise stick after the limit is gone.
+	 * walt_get_next_freq() applies the live limits anyway.
+	 */
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		if (pos->frequency <= freq) {
+			if (pos->frequency > below)
+				below = pos->frequency;
+		} else if (!above || pos->frequency < above) {
+			above = pos->frequency;
+		}
+	}
 
-	return policy->freq_table[idx].frequency;
+	if (below)
+		return below;
+
+	return above ? above : freq;
 }
 
 /*
@@ -850,18 +881,43 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	unsigned int j;
 	unsigned int next_f;
 
+	/*
+	 * Pass 1: read every active CPU's utilization now instead of using the
+	 * value it stored on its last accepted event.  The rate limit check runs
+	 * before any work, so a CPU whose events all land inside the rate limit
+	 * window would otherwise never refresh its util, and the cluster
+	 * decision could run on a value of arbitrary age.  Called under
+	 * update_lock, which serialises all writers of the sugov_cpu data.
+	 */
+	for_each_cpu(j, policy->cpus) {
+		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
+
+		j_sg_cpu->skip = time - j_sg_cpu->last_update > TICK_NSEC &&
+				 idle_cpu(j);
+		if (j_sg_cpu->skip)
+			continue;
+
+		sugov_get_util(j_sg_cpu, &j_sg_cpu->util, &j_sg_cpu->max);
+	}
+
+	/*
+	 * avg_cap feeds the hiload decision in walt_adjust_util(), so roll it
+	 * over before pass 2.  sg_cpu is never skipped (last_update == time),
+	 * so its walt_load is fresh.
+	 */
+	if (sg_cpu->walt_load.ws)
+		walt_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws, policy->cur);
+
+	/* Pass 2: aggregate and apply the WALT boosts */
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long j_util, j_max;
-		s64 delta_ns;
 
 		/*
-		 * If the CPU utilization was last updated before the previous
-		 * frequency update and the time elapsed since then is long enough,
-		 * don't take the CPU into account as it probably is idle now.
+		 * Skipped in pass 1: last updated more than a tick ago and idle
+		 * now, so it is not taken into account.
 		 */
-		delta_ns = time - j_sg_cpu->last_update;
-		if (delta_ns > TICK_NSEC && idle_cpu(j))
+		if (j_sg_cpu->skip)
 			continue;
 
 		j_util = j_sg_cpu->util;
@@ -886,7 +942,6 @@ static void waltgov_update_freq_shared(struct waltgov_callback *cb, u64 time,
 {
 	struct sugov_cpu *sg_cpu = container_of(cb, struct sugov_cpu, cb);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-	unsigned long util, max;
 	unsigned int next_f;
 	unsigned long irqflags;
 
@@ -894,35 +949,35 @@ static void waltgov_update_freq_shared(struct waltgov_callback *cb, u64 time,
 		return;
 
 	/*
-	 * Rate limit before doing any work.  This path used to aggregate the
-	 * per-CPU utilization and take update_lock first, so every event on every
-	 * CPU of the cluster serialised on that lock even when the update was
-	 * going to be dropped.  Only the flags the cluster decision reads from the
-	 * other CPUs are kept up to date here.
+	 * Rate limit before doing any work.  This path used to read the
+	 * utilization and take update_lock first, so every event on every CPU of
+	 * the cluster serialised on that lock even when the update was going to
+	 * be dropped.  The utilization of all CPUs is read fresh by
+	 * sugov_next_freq_shared() once an update is accepted; only the flags
+	 * and the activity timestamp are recorded here.
 	 */
-	if (!sugov_should_update_freq(sg_policy, time)) {
-		sg_cpu->flags = flags;
-		return;
-	}
+	sg_cpu->flags = flags;
+	sg_cpu->last_update = time;
 
-	sugov_get_util(sg_cpu, &util, &max);
+	if (!sugov_should_update_freq(sg_policy, time))
+		return;
 
 	/* irqsave: see waltgov_update_freq_single() */
 	raw_spin_lock_irqsave(&sg_policy->update_lock, irqflags);
 
-	sg_cpu->util = util;
-	sg_cpu->max = max;
-	sg_cpu->flags = flags;
+	/*
+	 * sugov_should_update_freq() ran unlocked, so another CPU of the
+	 * cluster may have committed in the meantime.  Re-check under the lock;
+	 * the cheap unlocked check above still filters most events.
+	 */
+	if (time - sg_policy->last_freq_update_time <
+	    sg_policy->min_rate_limit_ns && sg_policy->next_freq != UINT_MAX)
+		goto unlock;
 
-	sg_cpu->last_update = time;
-
-	if (sg_cpu->walt_load.ws)
-		walt_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
-				  sg_policy->policy->cur);
 	next_f = sugov_next_freq_shared(sg_cpu, time);
-
 	sugov_update_commit(sg_policy, time, next_f);
 
+unlock:
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, irqflags);
 }
 
