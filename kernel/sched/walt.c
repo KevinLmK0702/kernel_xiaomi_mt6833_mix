@@ -399,16 +399,20 @@ static void walt_fixup_pred_demand(struct rq *rq, struct task_struct *p,
 u64 walt_ktime_clock(void)
 {
 	/*
-	 * Return the last observed timestamp while the system is suspended
-	 * (or while timekeeping is already suspended, which happens when MTK's
-	 * s2idle path nests syscore_suspend inside a suspend): reading the
-	 * clock there trips ktime_get()'s WARN_ON(timekeeping_suspended).
+	 * ktime_get_mono_fast_ns() is NMI safe and, unlike ktime_get(), does not
+	 * warn once timekeeping is suspended - which happens here because MTK's
+	 * s2idle path nests syscore_suspend inside a suspend.  It also keeps the
+	 * common case from storing a timestamp in a global, which bounced that
+	 * cache line between CPUs on every scheduling event.
+	 *
+	 * The frozen value comes from walt_suspend(): the fast clock is only
+	 * frozen once the timekeeper is, and this syscore callback has been
+	 * observed to run before that.
 	 */
 	if (unlikely(walt_ktime_suspended || timekeeping_suspended))
 		return ktime_to_ns(ktime_last);
 
-	ktime_last = ktime_get();
-	return ktime_to_ns(ktime_last);
+	return ktime_get_mono_fast_ns();
 }
 
 /******************************************************************************
@@ -558,12 +562,11 @@ static void walt_resume(void)
 static int walt_suspend(void)
 {
 	/*
-	 * Do not read the clock here: this syscore callback has been observed
-	 * to run after timekeeping_suspend() on this platform and ktime_get()
-	 * warns once timekeeping is suspended. walt_ktime_clock() keeps
-	 * ktime_last up to date, so the timestamp frozen across suspend is the
-	 * last value observed before it.
+	 * Snapshot the clock for the suspended window.  This syscore callback has
+	 * been observed to run after timekeeping_suspend() on this platform, where
+	 * ktime_get() warns, but ktime_get_mono_fast_ns() is safe in that state.
 	 */
+	ktime_last = ns_to_ktime(ktime_get_mono_fast_ns());
 	walt_ktime_suspended = true;
 	return 0;
 }

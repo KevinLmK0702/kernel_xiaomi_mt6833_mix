@@ -755,6 +755,7 @@ static void waltgov_update_freq_single(struct waltgov_callback *cb, u64 time,
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned long util, max;
 	unsigned int next_f;
+	unsigned long irqflags;
 	bool busy;
 
 	if (!sg_policy->tunables->pl && (flags & WALT_CPUFREQ_PL))
@@ -774,8 +775,14 @@ static void waltgov_update_freq_single(struct waltgov_callback *cb, u64 time,
 	 * WALT may invoke this callback for a remote rq as well (task
 	 * migration), so serialise the decision with the policy lock just like
 	 * the shared-policy path does.
+	 *
+	 * irqsave, not plain lock: this callback is also driven from process
+	 * context (the fps_boost workqueue, via waltgov_boost_set()) with
+	 * interrupts enabled.  A plain raw_spin_lock() there could be
+	 * interrupted on the same CPU by the tick, which takes this very lock
+	 * from the rq path and would then spin on it forever.
 	 */
-	raw_spin_lock(&sg_policy->update_lock);
+	raw_spin_lock_irqsave(&sg_policy->update_lock, irqflags);
 
 	/*
 	 * The average capacity only makes sense once a WALT window is known;
@@ -803,7 +810,7 @@ static void waltgov_update_freq_single(struct waltgov_callback *cb, u64 time,
 
 	sugov_update_commit(sg_policy, time, next_f);
 
-	raw_spin_unlock(&sg_policy->update_lock);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, irqflags);
 }
 
 static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
@@ -852,13 +859,27 @@ static void waltgov_update_freq_shared(struct waltgov_callback *cb, u64 time,
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned long util, max;
 	unsigned int next_f;
+	unsigned long irqflags;
 
 	if (!sg_policy->tunables->pl && (flags & WALT_CPUFREQ_PL))
 		return;
 
+	/*
+	 * Rate limit before doing any work.  This path used to aggregate the
+	 * per-CPU utilization and take update_lock first, so every event on every
+	 * CPU of the cluster serialised on that lock even when the update was
+	 * going to be dropped.  Only the flags the cluster decision reads from the
+	 * other CPUs are kept up to date here.
+	 */
+	if (!sugov_should_update_freq(sg_policy, time)) {
+		sg_cpu->flags = flags;
+		return;
+	}
+
 	sugov_get_util(sg_cpu, &util, &max);
 
-	raw_spin_lock(&sg_policy->update_lock);
+	/* irqsave: see waltgov_update_freq_single() */
+	raw_spin_lock_irqsave(&sg_policy->update_lock, irqflags);
 
 	sg_cpu->util = util;
 	sg_cpu->max = max;
@@ -866,16 +887,14 @@ static void waltgov_update_freq_shared(struct waltgov_callback *cb, u64 time,
 
 	sg_cpu->last_update = time;
 
-	if (sugov_should_update_freq(sg_policy, time)) {
-		if (sg_cpu->walt_load.ws)
-			walt_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
-					  sg_policy->policy->cur);
-		next_f = sugov_next_freq_shared(sg_cpu, time);
+	if (sg_cpu->walt_load.ws)
+		walt_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
+				  sg_policy->policy->cur);
+	next_f = sugov_next_freq_shared(sg_cpu, time);
 
-		sugov_update_commit(sg_policy, time, next_f);
-	}
+	sugov_update_commit(sg_policy, time, next_f);
 
-	raw_spin_unlock(&sg_policy->update_lock);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, irqflags);
 }
 
 static void sugov_work(struct kthread_work *work)
