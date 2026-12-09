@@ -6,29 +6,36 @@
  * when the achieved frame rate drops below the target, applies up to three
  * complementary actuators:
  *
- *  1) cpufreq floor - raise each cluster's minimum frequency for a while.
- *                     On 4.14 this must be carried in user_policy.min, see
- *                     fb_apply_policy() below for why policy->min does not
- *                     work.
- *  2) WALT RTG      - attach the renderer to a related-thread-group id so the
- *                     ported "walt" cpufreq governor can push its target
- *                     utilisation to rtg_boost_freq while the group is busy.
+ *  1) WALT targets  - hand boost_pct to the ported "walt" cpufreq governor,
+ *                     which resolves it against each cluster and pushes its
+ *                     hispeed / rtg_boost target while the renderer's related
+ *                     thread group is busy.  This is the primary actuator: it
+ *                     is per CPU and decays with the load.
+ *  2) cpufreq floor - raise a cluster's minimum frequency.  On 4.14 this must
+ *                     be carried in user_policy.min, see fb_apply_policy()
+ *                     below for why policy->min does not work.  It is only an
+ *                     escalation tier: used when the fps deficit is deep and
+ *                     only on the clusters where WALT's related thread group
+ *                     is actually busy.
  *  3) graded boost  - the strength of (1) grows with the size of the fps
  *                     deficit instead of being a fixed binary step.
  *
  * Frame sources:
- *  - primary: DRM present (mtk_drm_present_fp), once per presented frame,
- *    always available in-kernel;
- *  - optional: the GED-KPI main-head notifier (ged_kpi_fps_notify_fp), used to
- *    learn the target fps the app/GED is aiming at and - only while the
- *    display source is silent - as a coarse cadence fallback.
+ *  - primary: the GED-KPI main-head notifier (ged_kpi_fps_notify_fp), which
+ *    also carries the target fps the app/GED is aiming at;
+ *  - fallback: DRM present (mtk_drm_present_fp), used only while GED is
+ *    silent (no GED hardware, GED disabled, or engines that do not report).
+ *
+ * The renderer head is the process that owns the frame stream; when several
+ * processes report at once a filter keeps tracking the old head until it has
+ * been silent for a while, so the boost does not flap between them.
  *
  * Everything is tunable at runtime through /proc/fps_boost/ and disabled by
  * default (enable = 0).
  *
  * This is a user-space-independent complement to MTK FPSGO/perfmgr.  The
- * frequency ceiling still belongs to MTK's own governor/thermal, so boost_pct
- * and hold_ms may need on-device tuning.
+ * frequency ceiling still belongs to MTK's own governor/thermal, so boost_pct,
+ * floor_pct and hold_ms may need on-device tuning.
  */
 
 #include <linux/module.h>
@@ -97,6 +104,15 @@ extern void waltgov_boost_freqs(int cpu, unsigned int *hispeed_freq,
 extern unsigned int waltgov_early_det_get(void);
 extern int waltgov_early_det_set(unsigned int on);
 extern unsigned long long waltgov_early_det_hits(void);
+
+/* Same layout as struct walt_cpu_load in kernel/sched/walt.h */
+struct walt_cpu_load {
+	unsigned long nl;
+	unsigned long pl;
+	bool rtgb_active;
+	u64 ws;
+};
+extern void waltgov_cpu_load(int cpu, struct walt_cpu_load *walt_load);
 #else
 static inline int waltgov_boost_set(unsigned int hispeed_pct,
 				    unsigned int rtg_pct) { return -ENODEV; }
@@ -107,6 +123,39 @@ static inline void waltgov_boost_freqs(int cpu, unsigned int *hispeed_freq,
 static inline unsigned int waltgov_early_det_get(void) { return 1; }
 static inline int waltgov_early_det_set(unsigned int on) { return -ENODEV; }
 static inline unsigned long long waltgov_early_det_hits(void) { return 0; }
+#endif
+
+/*
+ * Is WALT's related thread group busy on @cpu?  The escalation floor only makes
+ * sense on the clusters the renderer actually runs on, and there is no RTG to
+ * ask about when the governor is not built in.
+ */
+#if IS_ENABLED(CONFIG_CPU_FREQ_GOV_WALT)
+/*
+ * rtgb_active is a per-CPU property, so ask every CPU of the cluster: the
+ * renderer is rarely on the first CPU of a policy, and checking pol->cpu only
+ * kept the floor off exactly where it was needed.
+ */
+static bool fb_rtg_cluster_active(struct cpufreq_policy *pol)
+{
+	struct walt_cpu_load load;
+	unsigned int cpu;
+
+	for_each_cpu(cpu, pol->related_cpus) {
+		if (!cpu_online(cpu))
+			continue;
+		waltgov_cpu_load(cpu, &load);
+		if (load.rtgb_active)
+			return true;
+	}
+
+	return false;
+}
+#else
+static inline bool fb_rtg_cluster_active(struct cpufreq_policy *pol)
+{
+	return true;
+}
 #endif
 
 /* Early detection value we took over from the governor; -1 = untouched */
@@ -133,7 +182,8 @@ static int  fb_rtg_pid_user;
  * acts at all - no attach/detach churn when the boost toggles).
  */
 static int  fb_rtg_mode   = 2;
-static int  fb_floor_en   = 1;	/* raise the cpufreq floor */
+static int  fb_floor_en   = 1;	/* allow the escalation floor */
+static int  fb_floor_pct  = 80;	/* floor strength: % of the cluster max */
 static int  fb_graded     = 1;	/* scale boost_pct with the fps deficit */
 static int  fb_ged_target = 1;	/* prefer the target fps GED reports */
 
@@ -405,8 +455,23 @@ static void fb_frame_notify(int pid, unsigned long long interval_ns,
 	 * CRTC.  Feed the EMA from here and let fb_present_notify() only stand in
 	 * while GED is quiet.
 	 */
-	fb_ged_samples++;
-	fb_note_interval(interval_ns);
+	/*
+	 * Only the tracked head feeds the cadence: the head filter above exists
+	 * so that a PiP window or an overlay does not move the measurement, and
+	 * mixing their intervals into the EMA defeated it.
+	 *
+	 * Idle gaps are dropped exactly like on the display path: the first
+	 * frame after a pause reports the whole pause as its interval, which
+	 * would drag the EMA down and start a boost for content that is idle.
+	 * 0 (first frame of a head) is dropped as well.
+	 */
+	if (pid != fb_pid)
+		goto chain;
+
+	if (interval_ns && interval_ns <= FB_PRESENT_MAX_GAP_NS) {
+		fb_ged_samples++;
+		fb_note_interval(interval_ns);
+	}
 
 	fb_last_ged_ns = now;
 	(void)target_fps_margin;
@@ -833,11 +898,11 @@ static void fb_walt_early_det(bool enable)
 
 /* ------------------------------------------------------------------ */
 /* actuators (workqueue context only, never under fb_lock)             */
-static void fb_apply_actuator(bool on, unsigned int pct)
+static void fb_apply_actuator(bool on, unsigned int pct, bool escalate)
 {
 	struct cpufreq_policy *pol;
 	unsigned int cpu;
-	bool want_floor = on && fb_floor_en;
+	bool want_floor = on && fb_floor_en && escalate;
 
 	if (want_floor || fb_applied) {
 		for_each_possible_cpu(cpu) {
@@ -845,12 +910,18 @@ static void fb_apply_actuator(bool on, unsigned int pct)
 			if (!pol)
 				continue;
 
-			/* cpufreq_cpu_get() hands out the cluster policy for
-			 * every cpu in it; touch each policy once only, one
-			 * cpufreq_update_policy() per cluster is enough
+			/* cpufreq_cpu_get() hands out the cluster policy for every
+			 * cpu in it; touch each policy once only.  The floor is the
+			 * escalation tier, so it only goes to the clusters where
+			 * WALT's related thread group is busy - that is where the
+			 * renderer runs and where the governor's own boost already
+			 * applies.
 			 */
 			if (pol->cpu == cpu)
-				fb_apply_policy(pol, want_floor, pct);
+				fb_apply_policy(pol,
+						want_floor &&
+						fb_rtg_cluster_active(pol),
+						(unsigned int)fb_floor_pct);
 			cpufreq_cpu_put(pol);
 		}
 	}
@@ -883,6 +954,7 @@ static void fb_control(struct work_struct *work)
 	bool want = false;
 	bool requeue = true;
 	bool jank = false;
+	bool escalate = false;
 
 	mutex_lock(&fb_lock);
 
@@ -949,9 +1021,15 @@ static void fb_control(struct work_struct *work)
 
 	fb_boosting = want;
 	fb_cur_pct = want ? fb_tier_pct(fps, target) : 0;
+	/*
+	 * The floor is the escalation tier: only use it when the governor, which
+	 * rides on boost_pct, is clearly not enough - i.e. the deficit is deep.
+	 */
+	escalate = want && target &&
+		   (unsigned long)fps * 100 < (unsigned long)target * 85;
 	mutex_unlock(&fb_lock);
 
-	fb_apply_actuator(want, fb_cur_pct);
+	fb_apply_actuator(want, fb_cur_pct, escalate);
 
 	if (requeue)
 		queue_delayed_work(fb_wq, &fb_dwork,
@@ -982,6 +1060,7 @@ static int fb_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "hold_ms     : %d\n", fb_hold_ms);
 	seq_printf(m, "sample_ms   : %d\n", fb_sample_ms);
 	seq_printf(m, "floor_en    : %d\n", fb_floor_en);
+	seq_printf(m, "floor_pct   : %d\n", fb_floor_pct);
 	seq_printf(m, "pid         : %d\n", fb_pid);
 	seq_printf(m, "ema_fps     : %u\n", fps);
 	seq_printf(m, "samples     : %u\n", READ_ONCE(fb_sample_count));
@@ -1181,6 +1260,8 @@ static ssize_t fb_node_write(struct file *file, const char __user *ubuf,
 		fb_rtg_mode = clamp_val(val, 0, 2);
 	} else if (p == &fb_floor_en) {
 		fb_floor_en = val ? 1 : 0;
+	} else if (p == &fb_floor_pct) {
+		fb_floor_pct = clamp_val(val, 5, 100);
 	} else if (p == &fb_graded) {
 		fb_graded = val ? 1 : 0;
 	} else if (p == &fb_ged_target) {
@@ -1265,6 +1346,8 @@ static int __init fb_init(void)
 			     &fb_node_fops, &fb_rtg_pid_user);
 	e = proc_create_data("floor_en", 0644, fb_proc_root,
 			     &fb_node_fops, &fb_floor_en);
+	e = proc_create_data("floor_pct", 0644, fb_proc_root,
+			     &fb_node_fops, &fb_floor_pct);
 	e = proc_create_data("graded", 0644, fb_proc_root,
 			     &fb_node_fops, &fb_graded);
 	e = proc_create_data("ged_target", 0644, fb_proc_root,
@@ -1304,7 +1387,7 @@ static void __exit fb_exit(void)
 	fb_walt_early_det(false);
 	mutex_unlock(&fb_lock);
 
-	fb_apply_actuator(false, (unsigned int)fb_boost_pct);
+	fb_apply_actuator(false, 0, false);
 	destroy_workqueue(fb_wq);
 
 	if (fb_proc_root) {
