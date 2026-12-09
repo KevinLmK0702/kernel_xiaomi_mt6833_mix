@@ -30,7 +30,7 @@ concurrency:
 env:
   ARCH: arm64
   SUBARCH: arm
-  CLANG_VERSION: 16.0.6-20260807
+  CLANG_VERSION: 22.0.0git-20250928
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 1200M
   CCACHE_COMPILERCHECK: content
@@ -174,14 +174,14 @@ jobs:
           set -euxo pipefail
           mkdir -p "$HOME/toolchains"
 
-          # ZyCromerZ Clang 16.0.6
+          # ZyCromerZ Clang 22.0.0
           curl -fL --retry 5 --retry-delay 5 -o /tmp/clang.tar.gz \
             "https://github.com/ZyCromerZ/Clang/releases/download/${CLANG_VERSION}-release/Clang-${CLANG_VERSION}.tar.gz"
-          rm -rf /tmp/clang-extract "$HOME/toolchains/Clang-16.0"
+          rm -rf /tmp/clang-extract "$HOME/toolchains/Clang-22"
           mkdir -p /tmp/clang-extract
           tar -xzf /tmp/clang.tar.gz -C /tmp/clang-extract
-          mv /tmp/clang-extract "$HOME/toolchains/Clang-16.0"
-          test -x "$HOME/toolchains/Clang-16.0/bin/clang"
+          mv /tmp/clang-extract "$HOME/toolchains/Clang-22"
+          test -x "$HOME/toolchains/Clang-22/bin/clang"
 
           # Google GCC 4.9 binutils（android12L-release）
           rm -rf "$HOME/toolchains/gcc-arm64" "$HOME/toolchains/gcc-arm"
@@ -203,7 +203,7 @@ jobs:
       - name: 配置编译器环境
         run: |
           set -euo pipefail
-          CLANG_DIR="$HOME/toolchains/Clang-16.0"
+          CLANG_DIR="$HOME/toolchains/Clang-22"
           GCC64="$HOME/toolchains/gcc-arm64"
           GCC32="$HOME/toolchains/gcc-arm"
 
@@ -214,10 +214,10 @@ jobs:
           export LD_LIBRARY_PATH="${CLANG_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-          "${CLANG_DIR}/bin/clang" --version | head -n 1
+          "${CLANG_DIR}/bin/clang" --version | sed -n '1p'
           "${CLANG_DIR}/bin/ld.lld" --version
-          "${GCC64}/bin/aarch64-linux-android-as" --version | head -n 1
-          "${GCC32}/bin/arm-linux-androideabi-as" --version | head -n 1
+          "${GCC64}/bin/aarch64-linux-android-as" --version | sed -n '1p'
+          "${GCC32}/bin/arm-linux-androideabi-as" --version | sed -n '1p'
 
       # 固定键：每个矩阵任务一份 ccache，共 6 份
       - name: 恢复 ccache
@@ -364,7 +364,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          FLGS="--target=aarch64-linux-gnu -Wno-implicit-function-declaration -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-function -Wno-unused-label -Wno-incompatible-pointer-types"
+          FLGS="--target=aarch64-linux-gnu -Wno-implicit-function-declaration -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-function -Wno-unused-label -Wno-incompatible-pointer-types -Wno-error=default-const-init-var-unsafe"
 
           MAKE_ARGS=(
             CC="ccache ${CLANG_DIR}/bin/clang"
