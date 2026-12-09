@@ -102,6 +102,23 @@ struct sugov_policy {
 	unsigned int def_hispeed_freq;
 	unsigned int def_rtg_boost_freq;
 
+	/*
+	 * The frame boost request, snapped to an OPP of this cluster.  0 = no
+	 * request, the defaults above are used then.  Recomputed by
+	 * waltgov_boost_set() and sugov_start() so the hot path does not have to
+	 * search the frequency table on every update.
+	 */
+	unsigned int boost_hispeed_freq;
+	unsigned int boost_rtg_freq;
+
+	/*
+	 * Entry in waltgov_policies while the governor is started.  The frame
+	 * boost interface cannot walk global_tunables: this platform's cpufreq
+	 * driver sets CPUFREQ_HAVE_GOVERNOR_PER_POLICY, so global_tunables is
+	 * always NULL and every policy has tunables of its own.
+	 */
+	struct list_head boost_node;
+
 	/* Last decision, exposed through the read-only walt/decision node */
 	u64 last_time;
 	u64 update_count;
@@ -227,6 +244,9 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
 	return false;
 }
 
+static void walt_track_cycles(struct sugov_policy *sg_policy,
+			      unsigned int prev_freq, u64 upto);
+
 static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 				unsigned int next_freq)
 {
@@ -238,6 +258,16 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 
 	if (sugov_up_down_rate_limit(sg_policy, time, next_freq))
 		return;
+
+	/*
+	 * Account the time spent at the frequency we are leaving, so avg_cap is a
+	 * time weighted average over the window instead of "policy->cur sampled at
+	 * the moment of an update".  Without this a short spike at a high
+	 * frequency was weighted as if it had lasted the whole window, and a long
+	 * idle period at a low one hardly counted.  Qualcomm tracks this on every
+	 * frequency change as well.
+	 */
+	walt_track_cycles(sg_policy, policy->cur, time);
 
 	sg_policy->next_freq = next_freq;
 	sg_policy->last_freq_update_time = time;
@@ -363,6 +393,9 @@ static void walt_track_cycles(struct sugov_policy *sg_policy,
 	u64 next_ws = sg_policy->last_ws + walt_ravg_window;
 
 	upto = min(upto, next_ws);
+	/* Never move the cursor backwards (the window may have been reset). */
+	if (upto <= sg_policy->last_cyc_update_time)
+		return;
 	/* Track cycles in current window */
 	delta_ns = upto - sg_policy->last_cyc_update_time;
 	delta_ns *= prev_freq;
@@ -417,42 +450,30 @@ static void walt_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 static unsigned int waltgov_boost_hispeed_pct;
 static unsigned int waltgov_boost_rtg_pct;
 
-static unsigned int walt_snap_freq(struct cpufreq_policy *policy,
-				   unsigned int freq);
-
 /*
- * A frame boost may ask for its own strength, in percent of the cluster
- * maximum.  It is kept as a percentage rather than a frequency so that every
- * cluster resolves it against its own maximum, and it is snapped to a real OPP
- * exactly like the per-cluster defaults are.  0 = "use the default".
+ * Started policies, for the frame boost interface.  Protected by
+ * waltgov_policies_lock; sugov_start()/sugov_stop() add and remove entries
+ * under policy->rwsem, and nothing takes the rwsem while holding this lock.
  */
-static unsigned int walt_boost_freq(struct sugov_policy *sg_policy,
-				    unsigned int pct, unsigned int def_freq)
-{
-	if (!pct)
-		return def_freq;
-
-	return walt_snap_freq(sg_policy->policy,
-			      mult_frac(sg_policy->policy->cpuinfo.max_freq,
-					pct, 100));
-}
+static LIST_HEAD(waltgov_policies);
+static DEFINE_MUTEX(waltgov_policies_lock);
 
 /*
  * Effective hispeed / rtg_boost frequency: the tunable when it is set,
  * otherwise the per-cluster default while auto_boost is on.  0 means the boost
  * is disabled.
  *
- * An explicit tunable always wins, then a frame boost's request, then the
- * built-in per-cluster default.
+ * An explicit tunable always wins, then a frame boost's request (already
+ * snapped in waltgov_boost_set()), then the built-in per-cluster default.
  */
 static unsigned int walt_hispeed_freq(struct sugov_policy *sg_policy)
 {
 	unsigned int freq = sg_policy->tunables->hispeed_freq;
 
 	if (!freq && sg_policy->tunables->auto_boost)
-		freq = walt_boost_freq(sg_policy,
-				       READ_ONCE(waltgov_boost_hispeed_pct),
-				       sg_policy->def_hispeed_freq);
+		freq = sg_policy->boost_hispeed_freq ?
+		       sg_policy->boost_hispeed_freq :
+		       sg_policy->def_hispeed_freq;
 
 	return freq;
 }
@@ -462,9 +483,9 @@ static unsigned int walt_rtg_boost_freq(struct sugov_policy *sg_policy)
 	unsigned int freq = sg_policy->tunables->rtg_boost_freq;
 
 	if (!freq && sg_policy->tunables->auto_boost)
-		freq = walt_boost_freq(sg_policy,
-				       READ_ONCE(waltgov_boost_rtg_pct),
-				       sg_policy->def_rtg_boost_freq);
+		freq = sg_policy->boost_rtg_freq ?
+		       sg_policy->boost_rtg_freq :
+		       sg_policy->def_rtg_boost_freq;
 
 	return freq;
 }
@@ -581,6 +602,15 @@ static void walt_adjust_util(struct sugov_cpu *sg_cpu, unsigned long cpu_util,
 			sg_policy->pl_hits++;
 		*util = max(*util, pl);
 	}
+
+	/*
+	 * Everything above (RTG, hispeed, early detection, nl, pl) was applied on
+	 * top of the utilization that sugov_get_util() already clamped with
+	 * uclamp, so a group that asked for a cap could still be pushed to the
+	 * governor's boost target.  Clamp the result once more before it turns
+	 * into a frequency.
+	 */
+	*util = uclamp_util(cpu_rq(sg_cpu->cpu), *util);
 }
 
 /*
@@ -776,11 +806,10 @@ static void waltgov_update_freq_single(struct waltgov_callback *cb, u64 time,
 	 * migration), so serialise the decision with the policy lock just like
 	 * the shared-policy path does.
 	 *
-	 * irqsave, not plain lock: this callback is also driven from process
-	 * context (the fps_boost workqueue, via waltgov_boost_set()) with
-	 * interrupts enabled.  A plain raw_spin_lock() there could be
-	 * interrupted on the same CPU by the tick, which takes this very lock
-	 * from the rq path and would then spin on it forever.
+	 * irqsave, not plain lock: defensive.  waltgov_boost_set() no longer
+	 * runs the callback from process context (it only sets
+	 * need_freq_update), but a caller with IRQs enabled must never be able
+	 * to deadlock against the tick taking this lock on the same CPU.
 	 */
 	raw_spin_lock_irqsave(&sg_policy->update_lock, irqflags);
 
@@ -1016,8 +1045,10 @@ int walt_set_down_rate_limit_us(int cpu, unsigned int rate_limit_us)
 	if (!policy)
 		return -EINVAL;
 
-	if (policy->governor != &walt_gov)
+	if (policy->governor != &walt_gov) {
+		cpufreq_cpu_put(policy);
 		return -ENOENT;
+	}
 
 	mutex_lock(&global_tunables_lock);
 	sg_policy = policy->governor_data;
@@ -1056,8 +1087,10 @@ int walt_set_up_rate_limit_us(int cpu, unsigned int rate_limit_us)
 	if (!policy)
 		return -EINVAL;
 
-	if (policy->governor != &walt_gov)
+	if (policy->governor != &walt_gov) {
+		cpufreq_cpu_put(policy);
 		return -ENOENT;
+	}
 
 	mutex_lock(&global_tunables_lock);
 	sg_policy = policy->governor_data;
@@ -1096,11 +1129,23 @@ EXPORT_SYMBOL(walt_set_up_rate_limit_us);
 /* defaults back.  An explicit tunable written through sysfs still wins  */
 /* over both (see walt_hispeed_freq()).                                 */
 /* ------------------------------------------------------------------ */
+static void walt_refresh_boost_freqs(struct sugov_policy *sg_policy)
+{
+	unsigned int max_freq = sg_policy->policy->cpuinfo.max_freq;
+	unsigned int hs_pct = READ_ONCE(waltgov_boost_hispeed_pct);
+	unsigned int rtg_pct = READ_ONCE(waltgov_boost_rtg_pct);
+
+	WRITE_ONCE(sg_policy->boost_hispeed_freq, hs_pct ?
+		   walt_snap_freq(sg_policy->policy,
+				  mult_frac(max_freq, hs_pct, 100)) : 0);
+	WRITE_ONCE(sg_policy->boost_rtg_freq, rtg_pct ?
+		   walt_snap_freq(sg_policy->policy,
+				  mult_frac(max_freq, rtg_pct, 100)) : 0);
+}
+
 int waltgov_boost_set(unsigned int hispeed_pct, unsigned int rtg_pct)
 {
 	struct sugov_policy *sg_policy;
-	int cpus[NR_CPUS];
-	int n = 0, i;
 
 	if (hispeed_pct > 100 || rtg_pct > 100)
 		return -EINVAL;
@@ -1109,28 +1154,18 @@ int waltgov_boost_set(unsigned int hispeed_pct, unsigned int rtg_pct)
 	WRITE_ONCE(waltgov_boost_rtg_pct, rtg_pct);
 
 	/*
-	 * Collect one cpu per policy (the targets are per cluster) and poke them
-	 * outside the lock, so the governor's own locks are never taken under
-	 * global_tunables_lock.  The callback may still decline the update
-	 * because of the rate limits; the next WALT update picks it up then, and
-	 * a frame boost is followed by frames.
+	 * Refresh the snapped targets of every started policy and ask for a
+	 * forced re-evaluation.  The governor callback is not run from here: it
+	 * expects the rq context WALT calls it from (rq lock held, IRQs off, a
+	 * local rq), and the next WALT event - at the latest the next tick -
+	 * honours need_freq_update without the rate limit.
 	 */
-	mutex_lock(&global_tunables_lock);
-	if (global_tunables) {
-		list_for_each_entry(sg_policy,
-				    &global_tunables->attr_set.policy_list,
-				    tunables_hook) {
-			if (n >= ARRAY_SIZE(cpus))
-				break;
-			if (cpumask_empty(sg_policy->policy->cpus))
-				continue;
-			cpus[n++] = cpumask_first(sg_policy->policy->cpus);
-		}
+	mutex_lock(&waltgov_policies_lock);
+	list_for_each_entry(sg_policy, &waltgov_policies, boost_node) {
+		walt_refresh_boost_freqs(sg_policy);
+		WRITE_ONCE(sg_policy->need_freq_update, true);
 	}
-	mutex_unlock(&global_tunables_lock);
-
-	for (i = 0; i < n; i++)
-		waltgov_run_callback(cpu_rq(cpus[i]), WALT_CPUFREQ_BOOST_UPDATE);
+	mutex_unlock(&waltgov_policies_lock);
 
 	return 0;
 }
@@ -1148,19 +1183,15 @@ void waltgov_boost_freqs(int cpu, unsigned int *hispeed_freq,
 	struct sugov_policy *sg_policy;
 	unsigned int hs = 0, rtg = 0;
 
-	mutex_lock(&global_tunables_lock);
-	if (global_tunables) {
-		list_for_each_entry(sg_policy,
-				    &global_tunables->attr_set.policy_list,
-				    tunables_hook) {
-			if (!cpumask_test_cpu(cpu, sg_policy->policy->cpus))
-				continue;
-			hs = walt_hispeed_freq(sg_policy);
-			rtg = walt_rtg_boost_freq(sg_policy);
-			break;
-		}
+	mutex_lock(&waltgov_policies_lock);
+	list_for_each_entry(sg_policy, &waltgov_policies, boost_node) {
+		if (!cpumask_test_cpu(cpu, sg_policy->policy->related_cpus))
+			continue;
+		hs = walt_hispeed_freq(sg_policy);
+		rtg = walt_rtg_boost_freq(sg_policy);
+		break;
 	}
-	mutex_unlock(&global_tunables_lock);
+	mutex_unlock(&waltgov_policies_lock);
 
 	if (hispeed_freq)
 		*hispeed_freq = hs;
@@ -1197,14 +1228,10 @@ unsigned long long waltgov_early_det_hits(void)
 	struct sugov_policy *sg_policy;
 	unsigned long long hits = 0;
 
-	mutex_lock(&global_tunables_lock);
-	if (global_tunables) {
-		list_for_each_entry(sg_policy,
-				    &global_tunables->attr_set.policy_list,
-				    tunables_hook)
-			hits += sg_policy->early_hits;
-	}
-	mutex_unlock(&global_tunables_lock);
+	mutex_lock(&waltgov_policies_lock);
+	list_for_each_entry(sg_policy, &waltgov_policies, boost_node)
+		hits += sg_policy->early_hits;
+	mutex_unlock(&waltgov_policies_lock);
 
 	return hits;
 }
@@ -1404,6 +1431,7 @@ static struct sugov_policy *sugov_policy_alloc(struct cpufreq_policy *policy)
 
 	sg_policy->policy = policy;
 	raw_spin_lock_init(&sg_policy->update_lock);
+	INIT_LIST_HEAD(&sg_policy->boost_node);
 	return sg_policy;
 }
 
@@ -1619,6 +1647,15 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->def_rtg_boost_freq = walt_snap_freq(policy,
 		mult_frac(policy->cpuinfo.max_freq, WALT_DEFAULT_RTG_BOOST_PCT, 100));
 
+	/*
+	 * A policy can be restarted while a frame boost is in flight (governor
+	 * re-selection): inherit the request that is still in effect.
+	 */
+	mutex_lock(&waltgov_policies_lock);
+	walt_refresh_boost_freqs(sg_policy);
+	list_add_tail(&sg_policy->boost_node, &waltgov_policies);
+	mutex_unlock(&waltgov_policies_lock);
+
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
 
@@ -1642,6 +1679,10 @@ static void sugov_stop(struct cpufreq_policy *policy)
 {
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
+
+	mutex_lock(&waltgov_policies_lock);
+	list_del_init(&sg_policy->boost_node);
+	mutex_unlock(&waltgov_policies_lock);
 
 	for_each_cpu(cpu, policy->cpus)
 		waltgov_remove_callback(cpu);
