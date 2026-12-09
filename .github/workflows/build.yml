@@ -333,11 +333,11 @@ jobs:
               ;;
           esac
 
-          # 动态内核版本号：<BASE_VERSION>[-BakaSU-<版本>][-SUSFS-<版本>]
+          # 产物文件名保留版本号；内核显示统一为 4.14.357-Mix-<BASE_VERSION>
+          KERNEL_VERSION="${BASE_VERSION}"
           case "${VARIANT}" in
             Vanilla)
               VARIANT_TAGS="Vanilla"
-              KERNEL_VERSION="${BASE_VERSION}"
               ;;
             BakaSU|BakaSU+SUSFS)
               BAKASU_VER="$(git -C KernelSU describe --tags --abbrev=0 | sed -E 's/^v//; s/-rc[0-9]+$//')"
@@ -346,7 +346,6 @@ jobs:
                 SUSFS_VER="$(sed -nE 's/^#define[[:space:]]+SUSFS_VERSION[[:space:]]+"v?([0-9][^"]*)".*/\1/p' include/linux/susfs.h)"
                 VARIANT_TAGS="${VARIANT_TAGS}-SUSFS-${SUSFS_VER}"
               fi
-              KERNEL_VERSION="${BASE_VERSION}-${VARIANT_TAGS}"
               ;;
             *)
               echo "::error::未知变体 ${VARIANT}"
@@ -454,7 +453,8 @@ jobs:
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git
 
-          KSTR="Evergo and Everpal Kernel, compiled on ${DATE_STR}"
+          KREL="$(cat out/include/config/kernel.release)"
+          KSTR="Evergo and Everpal Kernel ${KREL}, compiled on ${DATE_STR}"
 
           sed -i "s/^kernel\.string=.*/kernel.string=${KSTR}/" AnyKernel3/anykernel.sh
           sed -i 's/^device\.name1=.*/device.name1=evergo/' AnyKernel3/anykernel.sh
