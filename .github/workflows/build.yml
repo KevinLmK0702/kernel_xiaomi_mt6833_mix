@@ -422,27 +422,6 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ env.CCACHE_KEY }}
 
-      # 产出 Image.kp；out/arch/arm64/boot/Image 保持未打补丁，两者都参与打包
-      - name: 修补 KPatch-Next-EXP（仅 BakaSU / BakaSU+SUSFS）
-        if: matrix.variant != 'Vanilla'
-        run: |
-          set -euo pipefail
-
-          KP_VERSION="0.13.14"
-          KP_BASE="https://github.com/741afb7/KPatch-Next-EXP/releases/download/${KP_VERSION}"
-
-          curl -fsSL --retry 3 -o kpimg "${KP_BASE}/kpimg-linux"
-          curl -fsSL --retry 3 -o kptools "${KP_BASE}/kptools-linux"
-          chmod +x kpimg kptools
-
-          ./kptools -p -i out/arch/arm64/boot/Image -k kpimg -o Image.kp
-
-          ./kptools -l -i Image.kp | tee kpatch-info.log
-          grep -qx 'patched=true' kpatch-info.log
-
-          ls -lh out/arch/arm64/boot/Image Image.kp
-          rm -f kpimg kptools kpatch-info.log
-
       - name: 打包 AnyKernel3
         run: |
           set -euo pipefail
@@ -450,37 +429,21 @@ jobs:
           TAGS="${VARIANT_TAGS}"
 
           rm -rf AnyKernel3
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          git clone --depth=1 https://github.com/KevinLmK0702/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git
 
           KREL="$(cat out/include/config/kernel.release)"
           KSTR="Evergo and Everpal Kernel ${KREL}, compiled on ${DATE_STR}"
 
           sed -i "s/^kernel\.string=.*/kernel.string=${KSTR}/" AnyKernel3/anykernel.sh
-          sed -i 's/^device\.name1=.*/device.name1=evergo/' AnyKernel3/anykernel.sh
-          sed -i 's/^device\.name2=.*/device.name2=everpal/' AnyKernel3/anykernel.sh
-          sed -i '/^device\.name[3-5]=.*/d' AnyKernel3/anykernel.sh
-          sed -i 's/^BLOCK=.*/BLOCK=boot;/' AnyKernel3/anykernel.sh
-          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' AnyKernel3/anykernel.sh
-          sed -i '/^backup_file init\.rc;/,/^append_file fstab\.tuna/d' AnyKernel3/anykernel.sh
 
-          grep -nE 'kernel\.string|device\.name|^BLOCK=|^IS_SLOT_DEVICE=' AnyKernel3/anykernel.sh
+          grep -n '^kernel\.string=' AnyKernel3/anykernel.sh
 
-          # 镜像 → 附加标记；非 Vanilla 变体各打两个包（原版 / KPN-EXP）
-          COMBOS=("out/arch/arm64/boot/Image|")
-          if [ "${VARIANT}" != "Vanilla" ]; then
-            COMBOS+=("Image.kp|-KPN-EXP")
-          fi
-
-          for combo in "${COMBOS[@]}"; do
-            img="${combo%|*}"
-            kp_tag="${combo#*|}"
-            zip_name="Mix-Kernel-${TAGS}${kp_tag}-${BASE_VERSION#v}${EXP_TAG}.zip"
-            cp -f "${img}" AnyKernel3/Image
-            rm -f "${zip_name}"
-            ( cd AnyKernel3 && zip -r9 "../${zip_name}" . > /dev/null )
-            ls -lh "${zip_name}"
-          done
+          zip_name="Mix-Kernel-${TAGS}-${BASE_VERSION#v}${EXP_TAG}.zip"
+          cp -f out/arch/arm64/boot/Image AnyKernel3/Image
+          rm -f "${zip_name}"
+          ( cd AnyKernel3 && zip -r9 "../${zip_name}" . > /dev/null )
+          ls -lh "${zip_name}"
 
           echo "ARTIFACT_NAME=Mix-Kernel-${TAGS}-${BASE_VERSION#v}-${BRANCH}" >> "$GITHUB_ENV"
 
