@@ -1359,6 +1359,7 @@ static int kbase_mem_umm_map_attachment(struct kbase_context *kctx,
 #if IS_ENABLED(CONFIG_MTK_TRUSTED_MEMORY_SUBSYSTEM) && IS_ENABLED(CONFIG_MTK_GZ_KREE)
 		uint64_t phy_addr = 0;
 		u64 sec_handle = 0;
+		u32 sec_handle32 = 0;
 
 		if (reg->flags & KBASE_REG_PROTECTED) {
 			struct dma_buf *dma_buf = reg->gpu_alloc->imported.umm.dma_buf;
@@ -1370,8 +1371,9 @@ static int kbase_mem_umm_map_attachment(struct kbase_context *kctx,
 #if IS_ENABLED(CONFIG_ARM_FFA_TRANSPORT)
 					trusted_mem_ffa_query_pa(&sec_handle, &phy_addr);
 #else
+					sec_handle32 = (u32)sec_handle;
 					trusted_mem_api_query_pa(0, 0, 0, NULL,
-						&sec_handle, NULL, 0, 0, &phy_addr);
+						&sec_handle32, NULL, 0, 0, &phy_addr);
 #endif
 				} 
 			} else {
