@@ -458,7 +458,7 @@ int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation,
         unsigned int load;
         ktime_t now;
         bool dwell_ok;
-        int num, bottom, level, target, ceiling, prev, step;
+        int num, bottom, level, target, ceiling, step;
 
         (void)util_gl_share;
         (void)util_cl_share;
