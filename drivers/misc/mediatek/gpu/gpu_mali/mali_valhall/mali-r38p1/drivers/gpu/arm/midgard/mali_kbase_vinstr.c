@@ -1249,7 +1249,7 @@ void MTK_kbasep_vinstr_hwcnt_release(void)
 	mutex_unlock(&gpu_vinstr_mtk_lock);
 }
 
-static inline void format_gpu_data(char *buf, u64 size, u64 *gpu_data, u32 lens)
+static inline void __maybe_unused format_gpu_data(char *buf, u64 size, u64 *gpu_data, u32 lens)
 {
 	char *ptr = buf;
 	char *buffer_end = buf + size;
@@ -1274,8 +1274,6 @@ void MTK_update_gpu_LTR(void)
 	unsigned int stall_counter[4] = {0};
 	int i = 0;
 
-	char gpu_data_print[PRINT_BUFFER_SIZE] = {0};
-	u32 gpu_data_ctl = 0;
 
 	mtk_get_gpu_loading(&pm_gpu_loading);
 #if defined(CONFIG_MTK_GPUFREQ_V2)

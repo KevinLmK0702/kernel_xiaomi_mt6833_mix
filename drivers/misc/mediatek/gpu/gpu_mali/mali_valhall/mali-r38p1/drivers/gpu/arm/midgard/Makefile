@@ -246,6 +246,7 @@ ccflags-y += \
     -I$(KO_CODE_PATH)/../../../../include
 
 ccflags-y += -Wno-error=typedef-redefinition -Wno-error=macro-redefined -Wno-error=visibility
+ccflags-y += -Wno-error=unused-variable -Wno-error=unused-but-set-variable -Wno-error=unused-function
 subdir-ccflags-y += $(ccflags-y)
 
 #
