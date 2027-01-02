@@ -658,3 +658,20 @@ unsigned int swpm_get_avg_power(enum power_rail type, unsigned int avg_window)
 }
 EXPORT_SYMBOL(swpm_get_avg_power);
 
+#ifdef CONFIG_MTK_GPU_SWPM_SUPPORT
+/*
+ * The Mali platform layer implements these, and it is built as a module on
+ * this tree, so the built-in SWPM code cannot link against them. Fall back
+ * to no-ops: the r38p1 port already stubs the whole GPU power model out
+ * (SWPM/LTR is not wired up), so nothing is lost until the module loads.
+ */
+void __weak MTKGPUPower_model_sspm_enable(void) { }
+
+void __weak MTKGPUPower_model_start_swpm(unsigned int interval_ns)
+{
+        (void)interval_ns;
+}
+
+void __weak MTKGPUPower_model_stop(void) { }
+#endif
+

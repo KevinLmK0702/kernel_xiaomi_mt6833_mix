@@ -2395,6 +2395,7 @@ unsigned int ged_kpi_get_cur_fps(void)
 	return 0;
 #endif /* MTK_GED_KPI */
 }
+EXPORT_SYMBOL(ged_kpi_get_cur_fps);
 /* ------------------------------------------------------------------- */
 unsigned int ged_kpi_get_cur_avg_cpu_time(void)
 {
@@ -2413,6 +2414,7 @@ unsigned int ged_kpi_get_cur_avg_gpu_time(void)
 	return 0;
 #endif /* MTK_GED_KPI */
 }
+EXPORT_SYMBOL(ged_kpi_get_cur_avg_gpu_time);
 /* ------------------------------------------------------------------- */
 unsigned int ged_kpi_get_cur_avg_response_time(void)
 {

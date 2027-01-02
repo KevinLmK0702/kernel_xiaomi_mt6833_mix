@@ -565,6 +565,7 @@ unsigned long ged_dvfs_get_last_commit_idx(void)
 {
 	return g_ged_dvfs_commit_idx;
 }
+EXPORT_SYMBOL(ged_dvfs_get_last_commit_idx);
 
 #ifdef CONFIG_MTK_GPU_OPP_STATS_SUPPORT
 void ged_opp_stat_step(void)

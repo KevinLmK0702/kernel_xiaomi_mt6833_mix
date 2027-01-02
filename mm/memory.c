@@ -174,6 +174,7 @@ void mm_trace_rss_stat(int member, long count, long value)
 	if ((count & thresh_mask) != ((count - value) & thresh_mask))
 		trace_rss_stat(member, count);
 }
+EXPORT_SYMBOL(mm_trace_rss_stat);
 
 #if defined(SPLIT_RSS_COUNTING)
 
